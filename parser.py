@@ -76,7 +76,7 @@ def stale_status(health, now=None, hours=6):
 # === ВАШИ НАСТРОЙКИ ===
 DEPARTMENT = "Бакалавриат"
 MAJOR = "Логистика"
-COURSE = "1 курс"
+COURSE = os.getenv("GTIFEM_COURSE", f"{max(1, datetime.now(ZoneInfo('Europe/Moscow')).year - 2026 + (datetime.now(ZoneInfo('Europe/Moscow')).month >= 9))} курс")
 GROUP = "6661"
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
@@ -123,13 +123,18 @@ def send_telegram(message):
     return success_count > 0
 
 def get_semester_months(now=None):
-    """Return (month_name, calendar_year) for the active semester."""
     now = now or datetime.now(ZoneInfo('Europe/Moscow'))
-    if 1 <= now.month <= 6:
-        return [(m, now.year) for m in MONTHS_ORDER[4:]]
-    if now.month in (7, 8):
-        return [(m, now.year) for m in MONTHS_ORDER[:4]]
-    return [(m, now.year) for m in MONTHS_ORDER[:4]]
+    # Previous month through next June (or upcoming academic year in summer).
+    end_year = now.year + (now.month >= 7)
+    result = []
+    for offset in range(-1, 11):
+        y, m = divmod(now.year * 12 + now.month - 1 + offset, 12)
+        m += 1
+        if (y, m) > (end_year, 6):
+            break
+        if m not in (7, 8):
+            result.append((MONTHS_ORDER[(m-9)%12], y))
+    return result
 
 
 def event_month(event):
@@ -183,7 +188,9 @@ def build_calendar(events):
         end = datetime.strptime(f"{ev['date']} {ev['time_end']}", '%d.%m.%Y %H:%M').replace(tzinfo=tz)
         if end <= start:
             raise ValueError(f'Неверный интервал занятия: {ev}')
-        event.add('dtstamp', start.astimezone(timezone.utc))
+        event.add('dtstamp', datetime.fromisoformat(ev['_modified']))
+        event.add('last-modified', datetime.fromisoformat(ev['_modified']))
+        event.add('sequence', ev.get('_sequence', 0))
         event.add('dtstart', start)
         event.add('dtend', end)
         cal.add_component(event)
@@ -200,7 +207,7 @@ def extract_teacher_from_cell(cell):
     cell_html = str(cell)
     match = re.search(r'<div class="aud">.*?</div>\s*(.*?)\s*<div class="number">', cell_html, re.DOTALL)
     if match:
-        teacher = match.group(1).strip().strip('"').strip()
+        teacher = BeautifulSoup(match.group(1), 'html.parser').get_text(' ', strip=True).strip('"').strip()
         if teacher and teacher not in ['. .', '']:
             return teacher
     return ""
@@ -240,14 +247,14 @@ async def wait_for_visible_elements(page, selector, timeout=10000):
 
 def parse_month_html(html, month_ui, year):
     soup = BeautifulSoup(html, 'html.parser')
-    table = soup.find('table')
+    table = soup
     if not table:
         print(f"⚠️ Таблица не найдена для месяца {month_ui}")
         return []
     
-    schedule_cells = table.find_all('td', attrs={'data-group': True})
+    schedule_cells = table.find_all('td', attrs={'data-group': GROUP, 'data-month': month_ui})
     
-    if len(schedule_cells) < 5: 
+    if not schedule_cells: 
         print(f"⚠️ Расписание для {month_ui} пустое или не загрузилось (найдено ячеек: {len(schedule_cells)})")
         return []
     
@@ -286,7 +293,7 @@ def parse_month_html(html, month_ui, year):
                 if time_match:
                     time_parts = [time_match.group(1), time_match.group(2)]
                 else:
-                    continue
+                    raise ValueError(f'Неверное время: {data_time}')
             
             if not data_day.isdigit():
                 raise ValueError(f'Нет номера дня: {data_day!r}')
@@ -427,190 +434,162 @@ def format_telegram_message(added, removed, changed, months_info):
     
     return msg
 
-async def main():
-    print("🚀 GTIFEM Schedule v2.3 (без команд)")
-    months_info = get_semester_months()
-    month_names = ", ".join([f"{m} {y}" for m, y in months_info])
-    print(f"📅 Парсим семестр: {month_names}")
-    
-    old_events = []
-    if os.path.exists('schedule.json'):
+
+STATE_PATH = 'health.json'
+
+def save_state(state):
+    atomic_write(STATE_PATH, json.dumps(state, ensure_ascii=False, indent=2) + '\n')
+
+def month_key(month, year):
+    return f"{year:04d}-{(MONTHS_ORDER.index(month)+8)%12+1:02d}"
+
+def signature(events):
+    return hashlib.sha256(json.dumps(sorted(events, key=event_uid), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+def reconcile(old, fresh, loaded, state, now):
+    accepted = []
+    pending = state.setdefault('pending_removals', {})
+    status = state.setdefault('months', {})
+    for month, year in loaded:
+        key = month_key(month, year)
+        ym = tuple(map(int, key.split('-')))
+        if (now.year-ym[0])*12 + now.month-ym[1] >= 2:
+            continue
+        before = [e for e in old if event_month(e)==ym]
+        after = [e for e in fresh if event_month(e)==ym]
+        if not after:
+            continue
+        if len({event_uid(e) for e in after}) != len(after):
+            raise ValueError('Повторяющиеся занятия: '+key)
+        removed = set(map(event_uid,before))-set(map(event_uid,after))
+        if len(removed)>max(5,len(before)//4):
+            sig = signature(after)
+            if pending.get(key)!=sig:
+                pending[key]=sig
+                print('Ожидаем повторного подтверждения массовой отмены: '+key)
+                continue
+        pending.pop(key,None)
+        status[key] = now_iso()
+        accepted.append((month,year))
+    if not accepted:
+        return old, [], [], []
+    return merge_schedule(old,fresh,accepted,accepted)
+
+def stamp_events(events, old):
+    previous = {event_uid(e):e for e in old}
+    for e in events:
+        prev = previous.get(event_uid(e), {})
+        fields = ('title','room','teacher','time_end','subject_type','subject_name')
+        changed = any(e.get(k)!=prev.get(k) for k in fields)
+        e['_modified'] = now_iso() if changed or not prev.get('_modified') else prev['_modified']
+        e['_sequence'] = int(prev.get('_sequence',0)) + int(bool(prev) and changed)
+
+def queue_message(state, message):
+    for chat in dict.fromkeys((TELEGRAM_CHAT_ID or '').split(',')):
+        if chat.strip():
+            state.setdefault('outbox', []).append({'chat':chat.strip(),'text':message})
+
+def flush_queue(state):
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    remaining = []
+    for item in state.get('outbox', []):
         try:
-            with open('schedule.json', 'r', encoding='utf-8') as f:
-                content = f.read().strip()
-                if content:
-                    old_events = json.loads(content)
-                    if not isinstance(old_events, list):
-                        raise ValueError("schedule.json должен содержать список")
-                    print(f"💾 Загружено старое расписание: {len(old_events)} пар")
-                else:
-                    raise ValueError("Пустой файл schedule.json")
-        except Exception as e:
-            raise RuntimeError(f"Не удалось прочитать schedule.json, публикация остановлена: {e}") from e
-    else:
-        if os.path.exists('schedule.ics'):
-            raise RuntimeError('Найден schedule.ics без schedule.json: для сохранения истории восстановите JSON перед запуском')
-        print("🆕 Это первый запуск, старого расписания нет.")
-    
-    all_events = []
-    successfully_loaded = []
-    
+            response = requests.post(f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage', json={'chat_id':item['chat'],'text':item['text']}, timeout=15)
+            if not response.ok or not response.json().get('ok'):
+                raise RuntimeError('Telegram rejected message')
+        except Exception:
+            remaining.append(item)
+            print('Telegram недоступен, уведомление сохранено')
+    state['outbox'] = remaining
+    save_state(state)
+
+async def main():
+    print('🚀 GTIFEM Schedule v2.4 (без команд)')
+    now = datetime.now(ZoneInfo('Europe/Moscow'))
+    months = get_semester_months(now)
+    state = read_json(STATE_PATH,{})
+    old = read_json('schedule.json',[])
+    if not isinstance(old,list):
+        raise ValueError('Некорректный JSON')
+    if Path('schedule.ics').exists():
+        count = len(Calendar.from_ical(Path('schedule.ics').read_bytes()).walk('VEVENT'))
+        if count > len(old):
+            raise RuntimeError('ICS содержит больше занятий, чем JSON; восстановите согласованные файлы')
+    state.setdefault('started',now_iso())
+    state['expected'] = sorted({month_key(m,y) for m,y in months if (y,(MONTHS_ORDER.index(m)+8)%12+1)<=(now.year,now.month) and any(event_month(e)==(y,(MONTHS_ORDER.index(m)+8)%12+1) for e in old)} | {f'{now.year:04d}-{now.month:02d}'} if now.month not in (7,8) else set())
+    fresh, loaded = [], []
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page()
-            await page.goto("https://gtifem.ru/dekanat/raspisanie/", timeout=30000)
-            await page.wait_for_load_state("networkidle")
+            await page.goto('https://gtifem.ru/dekanat/raspisanie/', timeout=30000)
             await page.wait_for_timeout(2000)
-            
-            await page.evaluate("""
-                () => { document.querySelectorAll('.sc-widget, .cookie-banner, .modal, .popup').forEach(el => el.remove()); }
-            """)
-            print("✅ Баннеры удалены")
-            
-            print("Выбираем параметры...")
-            await js_click_by_text(page, DEPARTMENT); await page.wait_for_timeout(1500)
-            await js_click_by_text(page, MAJOR); await wait_for_visible_elements(page, ".section.courses ul li a", timeout=10000); await page.wait_for_timeout(1500)
-            await js_click_by_text(page, COURSE); await wait_for_visible_elements(page, ".section.groups ul li a", timeout=10000); await page.wait_for_timeout(1500)
-            await js_click_by_text(page, GROUP); await wait_for_visible_elements(page, ".section.months ul li a", timeout=10000); await page.wait_for_timeout(1500)
-            
-            for month_ui, year in months_info:
-                print(f"\n📆 Парсим {month_ui} {year}...")
-                
-                # Проверяем, удался ли клик
-                click_success = await js_click_by_text(page, month_ui)
-                if not click_success:
-                    print(f"️ Пропускаем {month_ui} — не удалось выбрать месяц на сайте")
-                    continue
-                
+            await page.evaluate("() => document.querySelectorAll('.sc-widget, .cookie-banner, .modal, .popup').forEach(el => el.remove())")
+            for label, next_selector in [(DEPARTMENT,None),(MAJOR,'.section.courses ul li a'),(COURSE,'.section.groups ul li a'),(GROUP,'.section.months ul li a')]:
+                if not await js_click_by_text(page,label):
+                    raise RuntimeError('Не найден параметр: '+label)
+                if next_selector and not await wait_for_visible_elements(page,next_selector):
+                    raise RuntimeError('Не загрузились параметры: '+label)
+                await page.wait_for_timeout(1500)
+            for month,year in months:
                 try:
-                    await page.wait_for_selector("table", timeout=15000)
-                    await page.wait_for_timeout(3000)
-                    html = await page.content()
-                    month_events = parse_month_html(html, month_ui, year)
+                    if not await js_click_by_text(page,month):
+                        continue
+                    selector = f'td[data-group="{GROUP}"][data-month="{month}"] div.subject'
+                    await page.wait_for_selector(selector,state='visible',timeout=15000)
+                    # Require two identical snapshots, not just a generic table.
+                    first = await page.locator(selector).count()
+                    await page.wait_for_timeout(1500)
+                    events = parse_month_html(await page.content(),month,year)
+                    await page.wait_for_timeout(1000)
+                    again = parse_month_html(await page.content(),month,year)
+                    if not events or signature(events)!=signature(again) or first != len(events):
+                        raise ValueError('Нестабильная или пустая таблица')
+                    fresh.extend(events); loaded.append((month,year))
                 except Exception as exc:
-                    print(f"⚠️ {month_ui}: {exc}; старые данные сохранены")
-                    continue
-                
-                if len(month_events) == 0:
-                    print(f"⏭️ Пропускаем {month_ui} — расписание ещё не опубликовано")
-                    continue
-                    
-                print(f"✅ {month_ui}: найдено {len(month_events)} пар")
-                all_events.extend(month_events)
-                successfully_loaded.append((month_ui, year))
-                
-                await page.wait_for_timeout(1000)
-            
+                    print(f'{month} {year}: данные сохранены без изменений ({type(exc).__name__})')
             await browser.close()
-    
-    except Exception as e:
-        print(f"❌ Ошибка браузера: {e}")
-        raise
-    
-    print(f"\n📚 Всего найдено пар за семестр: {len(all_events)}")
-    
-    teachers_found = sum(1 for ev in all_events if ev.get('teacher'))
-    print(f"‍🏫 Пар с преподавателями: {teachers_found} из {len(all_events)}")
-    
-    if old_events and len(successfully_loaded) < len(months_info):
-        print('⚠️ Некоторые месяцы не загружены; их прежние события сохранены')
-    if not successfully_loaded:
-        raise RuntimeError('Не удалось загрузить ни одного месяца, файлы не изменены')
-
-    # Preserve all historical events and failed/unpublished months.
-    final_events, added, removed, changed = merge_schedule(
-        old_events, all_events, months_info, successfully_loaded
-    )
-    if not final_events or not all_events:
-        raise RuntimeError('Пустое расписание: публикация отменена')
-    for key in active_month_keys(successfully_loaded):
-        before = sum(event_month(e) == key for e in old_events)
-        after = sum(event_month(e) == key for e in final_events)
-        if before and before - after > max(5, before // 4):
-            raise RuntimeError(f'Подозрительная потеря занятий за {key}: {before} → {after}')
-    new_ics_data = build_calendar(final_events)
-    validate_ics(new_ics_data, len(final_events))
-    print(f"✅ ICS проверен: {len(final_events)} событий")
-    is_full_update = False
-    if len(all_events) > 0 and len(added) > len(all_events) * 0.5:
-        is_full_update = True
-    previous_active_count = sum(1 for e in old_events if event_month(e) in active_month_keys(months_info))
-    if previous_active_count > 0 and len(removed) > previous_active_count * 0.5:
-        is_full_update = True
-
-    # Validate first, then publish. Preserve prior history on failures.
-    if old_events and len(removed) > max(5, len(old_events) // 4):
-        raise RuntimeError('Подозрительно массовое удаление занятий: публикация остановлена')
-    entries = audit_entries(added, removed, changed)
-    if entries:
-        with open('changes.jsonl', 'a', encoding='utf-8') as f:
-            for entry in entries:
-                f.write(json.dumps(entry, ensure_ascii=False) + '\n')
-    atomic_write('schedule.ics', new_ics_data, binary=True)
-    atomic_write('schedule.json', json.dumps(final_events, ensure_ascii=False, indent=2) + '\n')
-    atomic_write('health.json', json.dumps({
-        'last_success': now_iso(), 'loaded_months': len(successfully_loaded),
-        'expected_months': len(months_info), 'total_events': len(final_events)
-    }, ensure_ascii=False, indent=2) + '\n')
-    print(f'💾 Сохранено {len(final_events)} событий, включая историю')
-
-    if is_full_update:
-        month_names_short = ", ".join([m.capitalize() for m, y in months_info[:3]])
-        if len(months_info) > 3:
-            month_names_short += f" и др."
-        msg = f"🔄 <b>Расписание полностью обновлено ({month_names_short})</b>\n\nГруппа: {GROUP}\nВсего пар в календаре: {len(final_events)}\nПреподавателей указано: {teachers_found}\n\nВремя обновления подписки зависит от календарного приложения."
-        send_telegram(msg)
-    elif added or removed or changed:
-        msg = format_telegram_message(added, removed, changed, months_info)
-        send_telegram(msg)
+    except Exception as exc:
+        print('Ошибка загрузки:',type(exc).__name__)
+    final, added, removed, changed = reconcile(old,fresh,loaded,state,now)
+    if loaded and final:
+        stamp_events(final,old)
+        payload = build_calendar(final)
+        validate_ics(payload,len(final))
+        entries = audit_entries(added,removed,changed)
+        if entries:
+            queue_message(state, f'Изменения расписания {GROUP}: +{len(added)}, −{len(removed)}, изменено {len(changed)}\n' + '\n'.join(f"{kind}: {e['date']} {e['time_start']} {e['title']}" for kind,items in [('Добавлено',added),('Удалено',removed),('Изменено',[e for e,_ in changed])] for e in items)[:3500])
+            path=Path('changes.jsonl')
+            atomic_write(path,(path.read_text(encoding='utf-8') if path.exists() else '')+''.join(json.dumps(e,ensure_ascii=False)+'\n' for e in entries))
+        atomic_write('schedule.ics',payload,binary=True)
+        atomic_write('schedule.json',json.dumps(final,ensure_ascii=False,indent=2)+'\n')
+        if all(k in state.get('months',{}) and datetime.now(UTC)-datetime.fromisoformat(state['months'][k])<timedelta(hours=6) for k in state['expected']):
+            state['last_success']=now_iso()
+        print(f'ICS проверен: {len(final)} занятий')
     else:
-        print("✅ Изменений не найдено. Уведомление не отправляем.")
-
-STATE_PATH = 'health.json'
-
-def send_alert(token, chat_id, message):
-    response = requests.post(
-        f'https://api.telegram.org/bot{token}/sendMessage',
-        json={'chat_id': chat_id, 'text': message}, timeout=20,
-    )
-    response.raise_for_status()
-    result = response.json()
-    if not result.get('ok'):
-        raise RuntimeError(f"Telegram error: {result.get('description')}")
-
-def check_health(health, state):
-    """Return an alert and updated state. Re-alert after a new success and outage."""
-    stale = stale_status(health)
-    previous_success = state.get('last_alerted_success')
-    last_success = health.get('last_success')
-    if not stale:
-        return None, {'last_alerted_success': None}
-    if previous_success == last_success:
-        return None, state
-    return (f'⚠️ GTIFEM Schedule: нет успешного обновления более 6 часов. '
-            f'Последняя успешная проверка: {last_success}.'), {'last_alerted_success': last_success}
+        print('Нет новых достоверных данных; календарь не изменён')
+    save_state(state)
+    monitor_main()
 
 def monitor_main():
-    health = read_json('health.json', {})
-    if not health.get('last_success'):
-        print('No successful parser run recorded yet; no alert sent.')
-        return
-    state = health.get('monitor', {})
-    message, next_state = check_health(health, state)
-    if message:
-        token = os.environ.get('TELEGRAM_BOT_TOKEN', '')
-        chats = [s.strip() for s in os.environ.get('TELEGRAM_CHAT_ID', '').split(',') if s.strip()]
-        if not token or not chats:
-            raise RuntimeError('TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not configured')
-        for chat in chats:
-            send_alert(token, chat, message)
-        print('Parser outage alert sent.')
-    if next_state != state:
-        atomic_write(STATE_PATH, json.dumps({**health, 'monitor': next_state}, ensure_ascii=False, indent=2) + '\n')
+    state=read_json(STATE_PATH,{})
+    state.setdefault('started',now_iso())
+    now=datetime.now(UTC)
+    alerts=state.setdefault('alerts',{})
+    for key in state.get('expected',[]) or ['parser']:
+        last=state.get('months',{}).get(key) or state.get('last_success') or state['started']
+        if now-datetime.fromisoformat(last)>timedelta(hours=6):
+            if alerts.get(key)!=last:
+                queue_message(state,f'⚠️ GTIFEM: нет успешной проверки {key} более 6 часов')
+                alerts[key]=last
+        else:
+            alerts.pop(key,None)
+    save_state(state)
+    flush_queue(state)
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ['--monitor']:
+if __name__ == '__main__':
+    if sys.argv[1:]==['--monitor']:
         monitor_main()
     elif not sys.argv[1:]:
         asyncio.run(main())
