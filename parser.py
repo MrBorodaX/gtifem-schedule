@@ -76,7 +76,11 @@ def stale_status(health, now=None, hours=6):
 # === ВАШИ НАСТРОЙКИ ===
 DEPARTMENT = "Бакалавриат"
 MAJOR = "Логистика"
-COURSE = os.getenv("GTIFEM_COURSE", f"{max(1, datetime.now(ZoneInfo('Europe/Moscow')).year - 2026 + (datetime.now(ZoneInfo('Europe/Moscow')).month >= 9))} курс")
+def course_for_date(now):
+    academic_year = now.year if now.month >= 9 else now.year - 1
+    return f"{max(1, academic_year - 2026 + 1)} курс"
+
+COURSE = os.getenv("GTIFEM_COURSE", course_for_date(datetime.now(ZoneInfo('Europe/Moscow'))))
 GROUP = "6661"
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
@@ -505,7 +509,7 @@ def flush_queue(state):
     save_state(state)
 
 async def main():
-    print('🚀 GTIFEM Schedule v2.4 (без команд)')
+    print('🚀 GTIFEM Schedule v2.4.1 (без команд)')
     now = datetime.now(ZoneInfo('Europe/Moscow'))
     months = get_semester_months(now)
     state = read_json(STATE_PATH,{})
@@ -526,11 +530,11 @@ async def main():
             await page.goto('https://gtifem.ru/dekanat/raspisanie/', timeout=30000)
             await page.wait_for_timeout(2000)
             await page.evaluate("() => document.querySelectorAll('.sc-widget, .cookie-banner, .modal, .popup').forEach(el => el.remove())")
-            for label, next_selector in [(DEPARTMENT,None),(MAJOR,'.section.courses ul li a'),(COURSE,'.section.groups ul li a'),(GROUP,'.section.months ul li a')]:
-                if not await js_click_by_text(page,label):
+            for label in (DEPARTMENT, MAJOR, COURSE, GROUP):
+                print(f'Выбираем параметр: {label}')
+                await page.wait_for_function("""target => Array.from(document.querySelectorAll('a')).some(el => el.textContent.trim().toLowerCase() === target.toLowerCase() && el.getClientRects().length > 0)""", arg=label, timeout=30000)
+                if not await js_click_by_text(page, label):
                     raise RuntimeError('Не найден параметр: '+label)
-                if next_selector and not await wait_for_visible_elements(page,next_selector):
-                    raise RuntimeError('Не загрузились параметры: '+label)
                 await page.wait_for_timeout(1500)
             for month,year in months:
                 try:
@@ -551,7 +555,7 @@ async def main():
                     print(f'{month} {year}: данные сохранены без изменений ({type(exc).__name__})')
             await browser.close()
     except Exception as exc:
-        print('Ошибка загрузки:',type(exc).__name__)
+        print(f'Ошибка загрузки: {type(exc).__name__}: {exc}')
     final, added, removed, changed = reconcile(old,fresh,loaded,state,now)
     if loaded and final:
         stamp_events(final,old)
