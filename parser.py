@@ -508,8 +508,40 @@ def flush_queue(state):
     state['outbox'] = remaining
     save_state(state)
 
+async def load_month(page, month, year, timeout=40):
+    """Wait for stable, nonempty parsed data for the exact group and month."""
+    selector = f'td[data-group="{GROUP}"][data-month="{month}"]'
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    previous = None
+    last_error = 'Нет ячеек нужного месяца'
+    while loop.time() < deadline:
+        count = await page.locator(selector).count()
+        if count:
+            try:
+                events = parse_month_html(await page.content(), month, year)
+                if events:
+                    sig = signature(events)
+                    if sig == previous:
+                        print(f'✅ {month} {year}: {len(events)} занятий подтверждено')
+                        return events
+                    previous = sig
+                    last_error = 'Ожидаем повторного совпадения данных'
+                else:
+                    previous = None
+                    last_error = f'{count} ячеек, но нет занятий'
+            except ValueError as exc:
+                previous = None
+                last_error = str(exc)
+        else:
+            previous = None
+            last_error = 'Нет ячеек нужного месяца и группы'
+        await page.wait_for_timeout(2000)
+    raise RuntimeError(f'{month} {year}: {last_error}')
+
+
 async def main():
-    print('🚀 GTIFEM Schedule v2.4.1 (без команд)')
+    print('🚀 GTIFEM Schedule v2.4.2 (без команд)')
     now = datetime.now(ZoneInfo('Europe/Moscow'))
     months = get_semester_months(now)
     state = read_json(STATE_PATH,{})
@@ -540,19 +572,10 @@ async def main():
                 try:
                     if not await js_click_by_text(page,month):
                         continue
-                    selector = f'td[data-group="{GROUP}"][data-month="{month}"] div.subject'
-                    await page.wait_for_selector(selector,state='visible',timeout=15000)
-                    # Require two identical snapshots, not just a generic table.
-                    first = await page.locator(selector).count()
-                    await page.wait_for_timeout(1500)
-                    events = parse_month_html(await page.content(),month,year)
-                    await page.wait_for_timeout(1000)
-                    again = parse_month_html(await page.content(),month,year)
-                    if not events or signature(events)!=signature(again) or first != len(events):
-                        raise ValueError('Нестабильная или пустая таблица')
+                    events = await load_month(page, month, year)
                     fresh.extend(events); loaded.append((month,year))
                 except Exception as exc:
-                    print(f'{month} {year}: данные сохранены без изменений ({type(exc).__name__})')
+                    print(f'{month} {year}: данные сохранены без изменений ({type(exc).__name__}: {exc})')
             await browser.close()
     except Exception as exc:
         print(f'Ошибка загрузки: {type(exc).__name__}: {exc}')
@@ -575,6 +598,8 @@ async def main():
         print('Нет новых достоверных данных; календарь не изменён')
     save_state(state)
     monitor_main()
+    if not loaded:
+        raise RuntimeError("Ни один месяц не загружен; календарь сохранён")
 
 def monitor_main():
     state=read_json(STATE_PATH,{})
