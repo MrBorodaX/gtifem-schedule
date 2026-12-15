@@ -44,5 +44,5 @@ jobs:
       uses: stefanzweifel/git-auto-commit-action@v5
       with:
         commit_message: "chore: auto-update schedule files"
-        file_pattern: "schedule.ics schedule.json debug.html"
+        file_pattern: "schedule.ics schedule.json health.json changes.jsonl"
         push_options: "--force-with-lease"
